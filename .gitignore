@@ -1,5 +1,14 @@
 __pycache__/
+*.pyc
+*.pyo
 data/
+checkpoints/
+.venv/
+venv/
+*.log
+*.err
+.start_time
 report.html
 models/tinyphysics_*.onnx
+actions_*.csv
 *.swp
