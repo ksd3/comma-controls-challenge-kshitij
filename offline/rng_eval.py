@@ -12,7 +12,9 @@ import numpy as np
 import onnxruntime as ort
 import pandas as pd
 from hashlib import md5
+from pathlib import Path
 
+# Constants matching tinyphysics.py exactly
 ACC_G = 9.81
 CONTROL_START_IDX = 100
 COST_END_IDX = 500
@@ -23,6 +25,7 @@ STEER_RANGE = [-2, 2]
 MAX_ACC_DELTA = 0.5
 DEL_T = 0.1
 LAT_ACCEL_COST_MULTIPLIER = 50.0
+FUTURE_PLAN_STEPS = 50  # FPS * 5
 
 
 class RNGReplayEvaluator:
@@ -63,8 +66,90 @@ class RNGReplayEvaluator:
             'tokens': np.expand_dims(tokens, axis=0).astype(np.int64),
         }
         res = self.ort_session.run(None, input_data)[0]
+        # Softmax with temperature 0.8
         logits = res[0, -1, :] / 0.8
         logits = logits - np.max(logits)
         probs = np.exp(logits) / np.sum(np.exp(logits))
+        # This is the critical RNG-consuming call
         sample = np.random.choice(VOCAB_SIZE, p=probs)
         return self._decode_token(sample)
+
+    def evaluate(self, data_path: str, actions: np.ndarray) -> dict:
+        """
+        Evaluate an action sequence on a segment, reproducing tinyphysics.py exactly.
+
+        Args:
+            data_path: Path to segment CSV (string, must match tinyphysics.py format)
+            actions: np.ndarray of shape [N] — actions for steps CONTROL_START_IDX onwards.
+                     If shorter than needed, pads with 0.0.
+
+        Returns:
+            dict with 'lataccel_cost', 'jerk_cost', 'total_cost'
+        """
+        data = self._load_data(data_path)
+        n_steps = len(data)
+
+        # Seed RNG identically to tinyphysics.py
+        seed = int(md5(data_path.encode()).hexdigest(), 16) % 10**4
+        np.random.seed(seed)
+
+        # Initialize histories (matching reset())
+        # Steps 0..CONTEXT_LENGTH-1: state from data, lataccel = target
+        state_history = []  # list of (roll, v, a) tuples
+        action_history = []
+        current_lataccel_history = []
+        target_lataccel_history = []
+
+        for i in range(CONTEXT_LENGTH):
+            row = data.iloc[i]
+            state_history.append((row['roll_lataccel'], row['v_ego'], row['a_ego']))
+            action_history.append(row['steer_command'])
+            current_lataccel_history.append(row['target_lataccel'])
+            target_lataccel_history.append(row['target_lataccel'])
+
+        current_lataccel = current_lataccel_history[-1]
+
+        # Pad actions if needed
+        n_control_steps = n_steps - CONTROL_START_IDX
+        if len(actions) < n_control_steps:
+            actions = np.concatenate([actions, np.zeros(n_control_steps - len(actions))])
+
+        # Simulate steps CONTEXT_LENGTH to n_steps-1
+        for step_idx in range(CONTEXT_LENGTH, n_steps):
+            row = data.iloc[step_idx]
+
+            # Record state and target (matching step())
+            state = (row['roll_lataccel'], row['v_ego'], row['a_ego'])
+            target = row['target_lataccel']
+            state_history.append(state)
+            target_lataccel_history.append(target)
+
+            # Control step: get action
+            if step_idx >= CONTROL_START_IDX:
+                action = float(actions[step_idx - CONTROL_START_IDX])
+            else:
+                action = row['steer_command']
+            action = np.clip(action, STEER_RANGE[0], STEER_RANGE[1])
+            action_history.append(action)
+
+            # Sim step: run physics model
+            # Build inputs from last CONTEXT_LENGTH entries
+            sim_states = state_history[-CONTEXT_LENGTH:]
+            sim_actions = action_history[-CONTEXT_LENGTH:]
+            past_preds = current_lataccel_history[-CONTEXT_LENGTH:]
+
+            tokenized_preds = self._tokenize(np.array(past_preds))
+            raw_states = [list(s) for s in sim_states]
+            states_array = np.column_stack([sim_actions, raw_states])
+
+            pred = self._predict(states_array, tokenized_preds)
+            pred = np.clip(pred, current_lataccel - MAX_ACC_DELTA,
+                          current_lataccel + MAX_ACC_DELTA)
+
+            if step_idx >= CONTROL_START_IDX:
+                current_lataccel = pred
+            else:
+                current_lataccel = target
+
+            current_lataccel_history.append(current_lataccel)
+
