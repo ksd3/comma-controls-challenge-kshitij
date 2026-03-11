@@ -153,3 +153,35 @@ class RNGReplayEvaluator:
 
             current_lataccel_history.append(current_lataccel)
 
+        # Compute cost (matching compute_cost())
+        targets = np.array(target_lataccel_history)[CONTROL_START_IDX:COST_END_IDX]
+        preds = np.array(current_lataccel_history)[CONTROL_START_IDX:COST_END_IDX]
+
+        lat_accel_cost = np.mean((targets - preds) ** 2) * 100
+        jerk_cost = np.mean((np.diff(preds) / DEL_T) ** 2) * 100
+        total_cost = lat_accel_cost * LAT_ACCEL_COST_MULTIPLIER + jerk_cost
+
+        return {
+            'lataccel_cost': lat_accel_cost,
+            'jerk_cost': jerk_cost,
+            'total_cost': total_cost,
+        }
+
+
+def extract_controller_actions(data_path: str, controller_type: str,
+                                model_path: str = "models/tinyphysics.onnx") -> np.ndarray:
+    """
+    Run a controller through tinyphysics.py and extract its actions.
+    Returns array of actions for steps CONTROL_START_IDX to end.
+    """
+    from tinyphysics import TinyPhysicsModel, TinyPhysicsSimulator
+    import importlib
+
+    model = TinyPhysicsModel(model_path, debug=False)
+    controller = importlib.import_module(f'controllers.{controller_type}').Controller()
+    sim = TinyPhysicsSimulator(model, data_path, controller=controller, debug=False)
+    sim.rollout()
+
+    # Actions from CONTROL_START_IDX onwards
+    return np.array(sim.action_history[CONTROL_START_IDX:])
+
