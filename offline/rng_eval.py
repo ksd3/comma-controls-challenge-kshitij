@@ -185,3 +185,38 @@ def extract_controller_actions(data_path: str, controller_type: str,
     # Actions from CONTROL_START_IDX onwards
     return np.array(sim.action_history[CONTROL_START_IDX:])
 
+
+if __name__ == "__main__":
+    """Verify RNG replay matches tinyphysics.py exactly."""
+    import sys
+    sys.path.insert(0, '.')
+    from tinyphysics import run_rollout
+
+    evaluator = RNGReplayEvaluator()
+    model_path = "models/tinyphysics.onnx"
+
+    test_segments = ["data/00000.csv", "data/00050.csv", "data/00100.csv",
+                     "data/00500.csv", "data/01000.csv"]
+
+    all_pass = True
+    for seg in test_segments:
+        # Run through tinyphysics.py
+        cost_orig, _, _ = run_rollout(seg, "pid", model_path)
+
+        # Extract PID actions
+        actions = extract_controller_actions(seg, "pid", model_path)
+
+        # Replay with our evaluator
+        cost_replay = evaluator.evaluate(seg, actions)
+
+        match = abs(cost_orig['total_cost'] - cost_replay['total_cost']) < 1e-4
+        status = "PASS" if match else "FAIL"
+        all_pass = all_pass and match
+
+        print(f"{seg}: {status}")
+        print(f"  Original:  lat={cost_orig['lataccel_cost']:.6f} jerk={cost_orig['jerk_cost']:.6f} total={cost_orig['total_cost']:.6f}")
+        print(f"  Replay:    lat={cost_replay['lataccel_cost']:.6f} jerk={cost_replay['jerk_cost']:.6f} total={cost_replay['total_cost']:.6f}")
+        if not match:
+            print(f"  DELTA: {abs(cost_orig['total_cost'] - cost_replay['total_cost']):.6f}")
+
+    print(f"\n{'ALL TESTS PASSED' if all_pass else 'SOME TESTS FAILED'}")
