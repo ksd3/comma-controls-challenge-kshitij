@@ -115,3 +115,47 @@ class SegmentMPCOptimizer:
         sh = list(state_hist)
         ah = list(action_hist)
         lh = list(lataccel_hist)
+
+        cost_lat = 0.0
+        cost_jerk = 0.0
+        n_terms = 0
+
+        for h in range(horizon):
+            s = step_idx + h
+            if s >= len(data):
+                break
+
+            # Action
+            if h == 0:
+                action = candidate_action
+            else:
+                cidx = s - CONTROL_START_IDX
+                if s < CONTROL_START_IDX:
+                    action = data.iloc[s]['steer_command']
+                elif 0 <= cidx < len(future_actions):
+                    action = future_actions[cidx]
+                else:
+                    action = 0.0
+
+            new_la = self._physics_step(sh, ah, lh, data.iloc[s], s, action)
+
+            # Cost contribution (only in scored window)
+            if CONTROL_START_IDX <= s < COST_END_IDX:
+                target = data.iloc[s]['target_lataccel']
+                cost_lat += (target - new_la) ** 2
+
+                if n_terms > 0:
+                    jerk = (new_la - prev_la) / DEL_T
+                    cost_jerk += jerk ** 2
+                prev_la = new_la
+                n_terms += 1
+
+        if n_terms > 0:
+            cost = (cost_lat / n_terms * 100 * LAT_ACCEL_COST_MULTIPLIER +
+                    cost_jerk / max(n_terms - 1, 1) * 100)
+        else:
+            cost = 0.0
+
+        return cost
+
+    def optimize(self, data_path, warm_start_actions,
