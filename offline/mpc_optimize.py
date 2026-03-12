@@ -76,3 +76,42 @@ class SegmentMPCOptimizer:
         sim_states = state_hist[-CONTEXT_LENGTH:]
         sim_actions = action_hist[-CONTEXT_LENGTH:]
         past_preds = lataccel_hist[-CONTEXT_LENGTH:]
+
+        tokenized = self._tokenize(np.array(past_preds))
+        raw = [list(s) for s in sim_states]
+        states_arr = np.column_stack([sim_actions, raw])
+
+        input_data = {
+            'states': np.expand_dims(states_arr, axis=0).astype(np.float32),
+            'tokens': np.expand_dims(tokenized, axis=0).astype(np.int64),
+        }
+        res = self.ort_session.run(None, input_data)[0]
+        logits = res[0, -1, :] / 0.8
+        logits -= logits.max()
+        probs = np.exp(logits)
+        probs /= probs.sum()
+        sample = np.random.choice(VOCAB_SIZE, p=probs)
+        pred = self.bins[sample]
+
+        prev_lataccel = lataccel_hist[-1]
+        pred = np.clip(pred, prev_lataccel - MAX_ACC_DELTA, prev_lataccel + MAX_ACC_DELTA)
+
+        if step_idx >= CONTROL_START_IDX:
+            new_lataccel = pred
+        else:
+            new_lataccel = data_row['target_lataccel']
+
+        lataccel_hist.append(new_lataccel)
+        return new_lataccel
+
+    def _evaluate_candidate(self, state_hist, action_hist, lataccel_hist,
+                           data, step_idx, candidate_action, horizon, future_actions):
+        """
+        Evaluate a candidate action by simulating H steps forward.
+        Assumes global RNG is set correctly before calling.
+        Returns horizon cost.
+        """
+        # Deep copy histories (we'll append to them)
+        sh = list(state_hist)
+        ah = list(action_hist)
+        lh = list(lataccel_hist)
