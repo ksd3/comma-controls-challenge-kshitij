@@ -159,3 +159,75 @@ class SegmentMPCOptimizer:
         return cost
 
     def optimize(self, data_path, warm_start_actions,
+                 n_candidates=50, horizon=6, num_passes=2,
+                 search_radii=None, verbose=False):
+        data = self._load_data(data_path)
+        n_steps = len(data)
+        seed = int(md5(data_path.encode()).hexdigest(), 16) % 10**4
+
+        if search_radii is None:
+            search_radii = [0.15, 0.075]
+
+        n_control = n_steps - CONTROL_START_IDX
+        actions = np.zeros(n_control)
+        n_copy = min(len(warm_start_actions), n_control)
+        actions[:n_copy] = warm_start_actions[:n_copy]
+
+        # Use a separate RNG for generating candidates (not the simulation RNG)
+        cand_rng = np.random.RandomState(seed + 99999)
+
+        for pass_num in range(num_passes):
+            radius = search_radii[min(pass_num, len(search_radii) - 1)]
+            improved = 0
+
+            # Initialize simulation from scratch
+            np.random.seed(seed)
+            state_hist = []
+            action_hist = []
+            lataccel_hist = []
+
+            for i in range(CONTEXT_LENGTH):
+                row = data.iloc[i]
+                state_hist.append((row['roll_lataccel'], row['v_ego'], row['a_ego']))
+                action_hist.append(row['steer_command'])
+                lataccel_hist.append(row['target_lataccel'])
+
+            # Warmup: steps 20 to 99
+            for step_idx in range(CONTEXT_LENGTH, CONTROL_START_IDX):
+                action = data.iloc[step_idx]['steer_command']
+                self._physics_step(state_hist, action_hist, lataccel_hist,
+                                  data.iloc[step_idx], step_idx, action)
+
+            # Scored steps: 100 to 499
+            for t in range(N_SCORED_STEPS):
+                step_idx = CONTROL_START_IDX + t
+
+                # Save state before this step
+                saved_sh = list(state_hist)
+                saved_ah = list(action_hist)
+                saved_lh = list(lataccel_hist)
+                saved_rng = copy_rng()
+
+                # Generate candidates
+                base = actions[t]
+                perturbs = cand_rng.randn(n_candidates) * radius
+                candidates = np.clip(base + perturbs, STEER_RANGE[0], STEER_RANGE[1])
+                candidates = np.append(candidates, base)
+
+                best_cost = float('inf')
+                best_action = base
+
+                for cand in candidates:
+                    # Restore state to before this step
+                    restore_rng(saved_rng)
+
+                    cost = self._evaluate_candidate(
+                        list(saved_sh), list(saved_ah), list(saved_lh),
+                        data, step_idx, cand, horizon, actions
+                    )
+
+                    if cost < best_cost:
+                        best_cost = cost
+                        best_action = cand
+
+                if best_action != base:
