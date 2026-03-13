@@ -231,3 +231,59 @@ class SegmentMPCOptimizer:
                         best_action = cand
 
                 if best_action != base:
+                    actions[t] = best_action
+                    improved += 1
+
+                # Advance with best action (from clean state)
+                state_hist = saved_sh
+                action_hist = saved_ah
+                lataccel_hist = saved_lh
+                restore_rng(saved_rng)
+                self._physics_step(state_hist, action_hist, lataccel_hist,
+                                  data.iloc[step_idx], step_idx, best_action)
+
+            # Steps after scoring window (500-599)
+            for step_idx in range(COST_END_IDX, n_steps):
+                cidx = step_idx - CONTROL_START_IDX
+                action = actions[cidx] if cidx < len(actions) else 0.0
+                self._physics_step(state_hist, action_hist, lataccel_hist,
+                                  data.iloc[step_idx], step_idx, action)
+
+            if verbose:
+                from offline.rng_eval import RNGReplayEvaluator
+                ev = RNGReplayEvaluator()
+                cost = ev.evaluate(data_path, actions)
+                print(f"  Pass {pass_num+1}: radius={radius:.3f}, improved={improved}/{N_SCORED_STEPS}, cost={cost['total_cost']:.2f}")
+
+        from offline.rng_eval import RNGReplayEvaluator
+        ev = RNGReplayEvaluator()
+        final_cost = ev.evaluate(data_path, actions)
+        return actions, final_cost
+
+
+if __name__ == "__main__":
+    import sys
+    sys.path.insert(0, '.')
+    from offline.rng_eval import RNGReplayEvaluator, extract_controller_actions
+
+    optimizer = SegmentMPCOptimizer()
+    evaluator = RNGReplayEvaluator()
+
+    seg = "data/00000.csv"
+    warm_actions = extract_controller_actions(seg, "pid")
+    warm_cost = evaluator.evaluate(seg, warm_actions)
+    print(f"Warm start (PID) cost: {warm_cost['total_cost']:.2f}")
+
+    # Test with small params first
+    t0 = time.time()
+    opt_actions, cost = optimizer.optimize(
+        seg, warm_actions,
+        n_candidates=10, horizon=3, num_passes=1,
+        search_radii=[0.1], verbose=True,
+    )
+    dt = time.time() - t0
+    print(f"Optimized cost: {cost['total_cost']:.2f}")
+    reduction = (1 - cost['total_cost'] / warm_cost['total_cost']) * 100
+    print(f"Reduction: {reduction:.1f}%")
+    print(f"Time: {dt:.1f}s")
+    print(f"Projected (n=50, H=6, 2 passes): ~{dt * (50/10) * (6/3) * 2:.0f}s per segment")
