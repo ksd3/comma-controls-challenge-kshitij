@@ -67,3 +67,39 @@ def get_segment_hash(data_path, model_path):
         else:
             action = controller.update(target, sim.current_lataccel, state, futureplan)
         action = np.clip(action, -2, 2)
+        sim.action_history.append(action)
+        sim.sim_step(step_idx)
+        sim.step_idx = step_idx + 1
+
+    return None
+
+
+def optimize_segment(args):
+    """Worker function for parallel MPC. Saves result to checkpoint."""
+    seg_path, controller_type, model_path, n_candidates, horizon, num_passes, search_radii = args
+    stem = seg_path.stem
+
+    # Skip if already checkpointed
+    ckpt_file = CHECKPOINT_DIR / f"{stem}.npz"
+    if ckpt_file.exists():
+        return stem, None  # signal: already done
+
+    from offline.mpc_optimize import SegmentMPCOptimizer
+    from offline.rng_eval import RNGReplayEvaluator, extract_controller_actions
+
+    try:
+        opt = SegmentMPCOptimizer(model_path)
+        ev = RNGReplayEvaluator(model_path)
+
+        warm = extract_controller_actions(str(seg_path), controller_type, model_path)
+        warm_cost = ev.evaluate(str(seg_path), warm)
+
+        opt_actions, cost = opt.optimize(
+            str(seg_path), warm,
+            n_candidates=n_candidates,
+            horizon=horizon,
+            num_passes=num_passes,
+            search_radii=search_radii,
+        )
+
+        # Save checkpoint
