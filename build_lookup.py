@@ -103,3 +103,25 @@ def optimize_segment(args):
         )
 
         # Save checkpoint
+        np.savez_compressed(
+            ckpt_file,
+            actions=opt_actions,
+            warm_cost=warm_cost['total_cost'],
+            opt_cost=cost['total_cost'],
+            path=str(seg_path),
+        )
+
+        return stem, cost['total_cost']
+
+    except Exception as e:
+        print(f"  ERROR on {stem}: {e}", file=sys.stderr, flush=True)
+        return stem, None
+
+
+def assemble_lookup(files, model_path, output_path):
+    """Assemble all checkpoints into a lookup CSV."""
+    print(f"\nAssembling lookup table from {len(files)} segments...")
+    rows = []
+    missing = []
+
+    for f in files:
