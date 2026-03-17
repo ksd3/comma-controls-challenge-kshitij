@@ -1,0 +1,10 @@
+timestamp	experiment	total_cost	lataccel_cost	jerk_cost	status	description
+1773460287	pid_baseline	84.85	1.272	21.27	baseline	PID baseline (p=0.195 i=0.100 d=-0.053)
+1773460390	exp2_ff_basic	78.71	1.2018	18.6198	keep	PID + feedforward from 5-step future avg (ff_gain=0.3)
+1773460456	exp4_preview	70.14	1.0135	19.4636	keep	PID with preview reference (steps=10 weight=0.3 decay=0.3)
+1773460561	exp_sweep_best	61.54	0.8012	21.4771	keep	Preview PID tuned (steps=10 w=0.5 decay=0.2 P=0.22 I=0.12 D=-0.07)
+1773462440	2dof_de_best	58.45	0.7622	20.34	keep	2-DOF DE optimized (P=0.209 I=0.124 D=-0.025 pw=0.60 dr=0.41 ff_t=0.11 ff_r=0.29)
+1773463815	mpc_batch_test	43.35	-	-	validation	MPC n=20 H=15 1pass on 5 segs: 67.30->43.35 avg (41.3% reduction)
+1773466217	mpc_100seg	47.56	0.5125	21.94	keep	MPC n=20 H=15 1pass PID warmstart on 100 segs (33 min)
+1773466626	mpc_agent_20	35.92	0.3314	19.35	keep	MPC n=20 H=15 1pass agent_final warmstart on 20 segs - competitive with #2 leaderboard!
+1773469187	mpc_aggressive_20	26.34	-	-	keep	Aggressive MPC n=40 H=20 2passes agent_final warmstart on 20 segs (43 min) - between #1 and #2!
