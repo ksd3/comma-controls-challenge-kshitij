@@ -191,3 +191,116 @@ class GPUExactMPC:
                 ], dim=-1)
                 states_in = torch.cat([states_in[:, 1:], nr.unsqueeze(1)], dim=1)
 
+                new_tok = torch.searchsorted(self.bins_gpu, sampled_la.clamp(-5, 5)).clamp(0, 1023)
+                toks = torch.cat([toks[:, 1:], new_tok.unsqueeze(1)], dim=1)
+
+        if n_lat > 0:
+            cost_lat = cost_lat / n_lat * 100
+            cost_jerk = cost_jerk / max(n_lat - 1, 1) * 100
+
+        return (cost_lat * LAT_ACCEL_COST_MULTIPLIER + cost_jerk).cpu().numpy()
+
+    def optimize(self, data_path, warm_start_actions,
+                 n_candidates=200, horizon=20, num_passes=2,
+                 search_radii=None, verbose=False):
+        data = self._load_data(data_path)
+        n_steps = len(data)
+        seed = int(md5(data_path.encode()).hexdigest(), 16) % 10**4
+
+        if search_radii is None:
+            search_radii = [0.15, 0.075]
+
+        # Pre-extract ALL uniform draws for this segment
+        uniforms = self._pre_extract_uniforms(seed, n_steps)
+
+        n_control = n_steps - CONTROL_START_IDX
+        actions = np.zeros(n_control)
+        n_copy = min(len(warm_start_actions), n_control)
+        actions[:n_copy] = warm_start_actions[:n_copy]
+        cand_rng = np.random.RandomState(seed + 99999)
+
+        for pass_num in range(num_passes):
+            radius = search_radii[min(pass_num, len(search_radii) - 1)]
+            improved = 0
+
+            # Real trajectory on CPU with exact RNG
+            np.random.seed(seed)
+            sh, ah, lh = [], [], []
+            for i in range(CONTEXT_LENGTH):
+                row = data.iloc[i]
+                sh.append((row['roll_lataccel'], row['v_ego'], row['a_ego']))
+                ah.append(row['steer_command'])
+                lh.append(row['target_lataccel'])
+
+            for step_idx in range(CONTEXT_LENGTH, CONTROL_START_IDX):
+                self._cpu_sim_step(sh, ah, lh, data.iloc[step_idx], step_idx,
+                                  data.iloc[step_idx]['steer_command'])
+
+            for t in range(N_SCORED_STEPS):
+                step_idx = CONTROL_START_IDX + t
+                saved_rng = (np.random.get_state()[0],
+                            np.random.get_state()[1].copy(),
+                            *np.random.get_state()[2:])
+
+                base = actions[t]
+                perturbs = cand_rng.randn(n_candidates) * radius
+                candidates = np.clip(base + perturbs, -2, 2)
+                candidates = np.append(candidates, base)
+
+                # GPU evaluation with exact stochastic physics
+                costs = self._gpu_eval_candidates(
+                    sh, ah, lh, data, step_idx, candidates,
+                    horizon, actions, uniforms
+                )
+
+                best_idx = np.argmin(costs)
+                best_action = candidates[best_idx]
+
+                if best_action != base:
+                    actions[t] = best_action
+                    improved += 1
+
+                # Advance real trajectory on CPU
+                np.random.set_state((saved_rng[0], saved_rng[1].copy(), *saved_rng[2:]))
+                self._cpu_sim_step(sh, ah, lh, data.iloc[step_idx], step_idx, best_action)
+
+            for step_idx in range(COST_END_IDX, n_steps):
+                cidx = step_idx - CONTROL_START_IDX
+                a = actions[cidx] if cidx < len(actions) else 0.0
+                self._cpu_sim_step(sh, ah, lh, data.iloc[step_idx], step_idx, a)
+
+            if verbose:
+                from offline.rng_eval import RNGReplayEvaluator
+                ev = RNGReplayEvaluator()
+                cost = ev.evaluate(data_path, actions)
+                print(f"  Pass {pass_num+1}: radius={radius:.3f}, improved={improved}/{N_SCORED_STEPS}, cost={cost['total_cost']:.2f}")
+
+        from offline.rng_eval import RNGReplayEvaluator
+        ev = RNGReplayEvaluator()
+        final_cost = ev.evaluate(data_path, actions)
+        return actions, final_cost
+
+
+if __name__ == "__main__":
+    import sys
+    sys.path.insert(0, '.')
+    from offline.rng_eval import RNGReplayEvaluator, extract_controller_actions
+
+    mpc = GPUExactMPC()
+    ev = RNGReplayEvaluator()
+
+    seg = "data/00000.csv"
+    warm = extract_controller_actions(seg, "pid")
+    warm_cost = ev.evaluate(seg, warm)
+    print(f"Warm start (PID): {warm_cost['total_cost']:.2f}")
+
+    # Test
+    t0 = time.time()
+    opt_actions, cost = mpc.optimize(
+        seg, warm, n_candidates=200, horizon=20, num_passes=2,
+        search_radii=[0.15, 0.075], verbose=True,
+    )
+    dt = time.time() - t0
+    print(f"Final: {cost['total_cost']:.2f} ({(1-cost['total_cost']/warm_cost['total_cost'])*100:+.1f}%)")
+    print(f"Time: {dt:.1f}s")
+    print(f"Projected 5000 segs sequential: {dt*5000/3600:.1f} hours")
