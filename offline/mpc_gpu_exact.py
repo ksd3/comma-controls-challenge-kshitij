@@ -93,3 +93,101 @@ class GPUExactMPC:
         # Each sim step consumes one uniform draw (from step CONTEXT_LENGTH onwards)
         uniforms = np.array([np.random.random() for _ in range(n_steps - CONTEXT_LENGTH)])
         return uniforms
+
+    @torch.no_grad()
+    def _gpu_eval_candidates(self, sh, ah, lh, data, step_idx, candidates,
+                             horizon, future_actions, uniforms):
+        """
+        Evaluate N candidates on GPU using exact stochastic physics.
+        Uses pre-extracted uniform draws for deterministic sampling.
+        """
+        N = len(candidates)
+
+        # Build states [N, CL, 4]
+        sh_ctx = sh[-(CONTEXT_LENGTH - 1):]
+        ah_ctx = ah[-(CONTEXT_LENGTH - 1):]
+        base_rows = [[a, s[0], s[1], s[2]] for s, a in zip(sh_ctx, ah_ctx)]
+        base = torch.tensor(base_rows, dtype=torch.float32, device=self.device)
+        base_n = base.unsqueeze(0).expand(N, -1, -1)  # [N, CL-1, 4]
+
+        dr = data.iloc[step_idx]
+        cand_t = torch.tensor(candidates, dtype=torch.float32, device=self.device)
+        new_row = torch.stack([
+            cand_t,
+            torch.full((N,), dr['roll_lataccel'], device=self.device),
+            torch.full((N,), dr['v_ego'], device=self.device),
+            torch.full((N,), dr['a_ego'], device=self.device),
+        ], dim=-1)  # [N, 4]
+        states_in = torch.cat([base_n, new_row.unsqueeze(1)], dim=1)  # [N, CL, 4]
+
+        # Tokens [N, CL]
+        toks = torch.tensor(
+            self._tokenize_np(np.array(lh[-CONTEXT_LENGTH:])),
+            dtype=torch.int64, device=self.device
+        ).unsqueeze(0).expand(N, -1).clone()
+
+        prev_la = torch.full((N,), lh[-1], dtype=torch.float32, device=self.device)
+
+        cost_lat = torch.zeros(N, device=self.device)
+        cost_jerk = torch.zeros(N, device=self.device)
+        n_lat = 0
+        prev_la_for_jerk = prev_la.clone()
+
+        for h in range(min(horizon, len(data) - step_idx)):
+            s = step_idx + h
+
+            # GPU forward pass
+            logits = self.gpu_model(states_in, toks)[:, -1, :] / TEMPERATURE
+            probs = F.softmax(logits, dim=-1)
+
+            # EXACT stochastic sampling using pre-extracted uniform draw
+            uniform_idx = s - CONTEXT_LENGTH  # index into uniforms array
+            u = uniforms[uniform_idx]
+            u_tensor = torch.tensor(u, dtype=torch.float32, device=self.device)
+
+            cdf = torch.cumsum(probs, dim=-1)  # [N, 1024]
+            # searchsorted: for each candidate, find token where CDF >= u
+            tokens = torch.searchsorted(cdf, u_tensor.expand(N, 1)).squeeze(-1)  # [N]
+            tokens = tokens.clamp(0, VOCAB_SIZE - 1)
+            sampled_la = self.bins_gpu[tokens]  # [N]
+
+            # Clamp
+            sampled_la = sampled_la.clamp(prev_la - MAX_ACC_DELTA, prev_la + MAX_ACC_DELTA)
+
+            # For warmup steps, override with target
+            if s < CONTROL_START_IDX:
+                sampled_la = torch.full((N,), data.iloc[s]['target_lataccel'], device=self.device)
+
+            # Cost
+            if CONTROL_START_IDX <= s < COST_END_IDX:
+                target = data.iloc[s]['target_lataccel']
+                cost_lat += (target - sampled_la) ** 2
+                n_lat += 1
+                if n_lat > 1:
+                    jerk = (sampled_la - prev_la_for_jerk) / DEL_T
+                    cost_jerk += jerk ** 2
+                prev_la_for_jerk = sampled_la.clone()
+
+            prev_la = sampled_la
+
+            # Prepare next step
+            if h + 1 < horizon and s + 1 < len(data):
+                ns = s + 1
+                ndr = data.iloc[ns]
+                cidx = ns - CONTROL_START_IDX
+                if ns < CONTROL_START_IDX:
+                    na = torch.full((N,), ndr['steer_command'], device=self.device)
+                elif 0 <= cidx < len(future_actions):
+                    na = torch.full((N,), float(future_actions[cidx]), device=self.device)
+                else:
+                    na = torch.zeros(N, device=self.device)
+                na = na.clamp(-2, 2)
+
+                nr = torch.stack([
+                    na,
+                    torch.full((N,), ndr['roll_lataccel'], device=self.device),
+                    torch.full((N,), ndr['v_ego'], device=self.device),
+                    torch.full((N,), ndr['a_ego'], device=self.device),
+                ], dim=-1)
+                states_in = torch.cat([states_in[:, 1:], nr.unsqueeze(1)], dim=1)
+
