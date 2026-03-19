@@ -8,7 +8,7 @@ venv/
 *.log
 *.err
 .start_time
-report.html
+# report.html is tracked (submission artifact)
 models/tinyphysics_*.onnx
 actions_*.csv
 *.swp
